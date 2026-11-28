@@ -1,0 +1,114 @@
+name: Publicar pacote do repositório privado
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag existente no repositório privado (vazio = versão estável mais recente)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-music
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: vars.SOURCE_ACCESS_READY == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Ler tags do código privado (chave somente leitura)
+        uses: actions/checkout@v4
+        with:
+          repository: IgorFmatheus/everest-kitchen-music-pack
+          ref: main
+          path: source
+          fetch-depth: 0
+          lfs: false
+          ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Selecionar tag ainda não publicada
+        id: version
+        working-directory: source
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$REQUESTED_TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p')
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Informe uma tag estável no formato v1.2.3.' >&2
+            exit 1
+          fi
+          git rev-parse --verify "refs/tags/$tag" > /dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --json isDraft --jq 'select(.isDraft == false)' | grep -q .; then
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            echo "$tag já está publicada; nenhum áudio será baixado." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Baixar código da versão e os áudios Git LFS
+        if: steps.version.outputs.publish == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: IgorFmatheus/everest-kitchen-music-pack
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          path: source
+          lfs: true
+          ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Preparar Node
+        if: steps.version.outputs.publish == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      - name: Instalar, testar e compilar
+        if: steps.version.outputs.publish == 'true'
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Compactar módulo e gerar checksums
+        if: steps.version.outputs.publish == 'true'
+        working-directory: source/dist/package
+        run: |
+          zip -q -r ../everest-kitchen-music-pack.zip .
+          cd ..
+          sha256sum module.json everest-kitchen-music-pack.zip > SHA256SUMS.txt
+
+      - name: Publicar apenas o pacote compilado
+        if: steps.version.outputs.publish == 'true'
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --draft --target main --title "Everest Kitchen Music Pack $RELEASE_TAG" --notes 'Pacote para Foundry VTT 13. O ZIP inclui músicas, compêndio e scripts necessários ao módulo. O desenvolvimento é mantido em repositório privado.'
+          fi
+          gh release upload "$RELEASE_TAG" dist/module.json dist/everest-kitchen-music-pack.zip dist/SHA256SUMS.txt --clobber
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+          echo "Publicado: https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
